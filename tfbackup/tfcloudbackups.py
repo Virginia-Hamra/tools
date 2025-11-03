@@ -1,8 +1,8 @@
-# export TFC_TOKEN="nWsmV88gvSXRGA.atlasv1.SSOzGnv5u90bpD9FLh6oL00B5erbBzgJDgobjWI4JrpQwryIQWrlTNovDyhyRN2Cl9E"
+# export TFC_TOKEN=""
 
 # curl -s --header "Authorization: Bearer $TFC_TOKEN" \
 #      --header "Content-Type: application/vnd.api+json" \
-#      "https://app.terraform.io/api/v2/organizations/SURA-CL/workspaces"
+#      "https://app.terraform.io/api/v2/organizations/ORG/workspaces"
 
 import requests
 import os
