@@ -1,0 +1,527 @@
+name: workflow_devops_terraform
+
+on:
+  workflow_call:
+    inputs:
+      UNLOCK_ID:
+        description: 'ID to unlock Terraform'
+        type: string
+        required: false
+      APP_ID:
+        description: 'GitHub App ID'
+        type: string
+        required: false
+      APROVERS_TEAM:
+        description: 'Approvers for manual approval'
+        type: string
+        required: true
+
+    secrets:
+      APP_PRIVATE_KEY:
+        description: 'GitHub App Private Key'
+        required: false
+      DEVOPS_PAT:
+        description: 'DevOps GitHub Personal Access Token'
+        required: false
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  # ================================================================
+  set-env:
+    name: "🔰 Setting ENVs"
+    runs-on: self-hosted
+    outputs:
+      ENVIRONMENT: "main"
+      ENVIRONMENT_SLUG: "prod"
+      ENVIRONMENT_SLUGMA: "MAIN"
+      EXPECTED_BRANCH : ${{ github.ref_name }}
+
+    steps:
+      - name: 💠 Checking out code
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          token: ${{ secrets.DEVOPS_PAT }}
+
+      - name: 💠 Setting up backend config
+        shell: bash
+        run: |
+          # set -x
+
+          # Reading backend.config values
+          # NOTE: tr -d ' "[:space:]' is important for Windows-stylized files.
+          # ----------------------------
+          bucket=$(grep 'bucket' backend.config | awk -F'=' '{print $2}' | tr -d ' "[:space:]')
+
+          echo "[i] Bucker value found is : $bucket"
+
+          # Validating bucket's name
+          # ----------------------------
+          if [[ "$bucket" == "devops-github-terraform" ]]; then
+            echo "[i] Bucket is valid! Proceeding..."
+
+            # Reading org and team names from variables.tf file
+            # ----------------------------
+            org_name=$(grep 'org_name' variables.tf | awk -F'=' '{print $2}' | tr -d ' "[:space:]')
+            team_name=$(grep 'team_name' variables.tf | awk -F'=' '{print $2}' | tr -d ' "[:space:]')
+
+            echo "[i] Retrieving org_name value : $org_name"
+            echo "[i] Retrieving team_name value : $team_name"
+
+            # Replacing $ORG_NAME and $TEAM_NAME in backend.config file
+            # ----------------------------
+            sed -i "s/\$ORG_NAME/$org_name/g" backend.config
+            sed -i "s/\$TEAM_NAME/$team_name/g" backend.config
+            echo "[i] Validating again modified backend.config file."
+            cat backend.config
+
+          else
+            echo "[i] Provided bucket value is NOT valid!"
+          fi
+
+      - name: 💠 Uploading backend config
+        if: ${{ (github.ref_name == 'main') }} # Only for DevOps Team
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-config-main
+          path: |
+            backend.config
+          if-no-files-found: error
+          overwrite: true
+
+  # ================================================================
+  tf-unlock:
+    needs: [set-env]
+    name: "🔰 TF Unlock"
+    runs-on: self-hosted
+    if: ${{ (inputs.UNLOCK_ID != '' || inputs.UNLOCK_ID != null) }}
+
+    permissions:
+      contents: 'read'
+      id-token: 'write'
+
+    container:
+      image: gcr.io/suracrossit-2/devops/gcloud:tfswitch
+      options: --user root
+      credentials:
+        username: "_json_key"
+        password: ${{ secrets.GCP_SERVICE_ACCOUNT_KEY }}
+
+    steps:
+    - name: 💠 Checking out code
+      uses: actions/checkout@v4
+      with:
+        submodules: recursive
+        token: ${{ secrets.DEVOPS_PAT }}
+
+    - name: 💠 Creating GH app token
+      uses: tibdex/github-app-token@v2
+      id: app-token
+      with:
+        app_id: ${{ vars.APP_ID || inputs.APP_ID }}
+        private_key: ${{ secrets.APP_PRIVATE_KEY }}
+
+    - name: 💠Setting up GH credentials
+      id: set-credentials
+      run: |
+        if [ -n "${{ secrets.DEVOPS_PAT }}" ]; then
+          echo " -> Tomando el DEVOPS_PAT de secrets..."
+          echo "GIT_CREDENTIALS=https://user:${{ secrets.DEVOPS_PAT }}@github.com" >> $GITHUB_ENV
+
+        elif [ -n "${{ steps.app-token.outputs.token }}" ]; then
+          echo " -> Tomando el Github App Token..."
+          echo "GIT_CREDENTIALS=https://user:${{ steps.app-token.outputs.token }}@github.com" >> $GITHUB_ENV
+
+        else
+          echo "No valid GitHub credentials found."
+          exit 1
+        fi
+
+    - name: 💠 Extending Git credentials
+      uses: de-vri-es/setup-git-credentials@v2
+      with:
+        credentials: ${{ env.GIT_CREDENTIALS }}
+
+    - name: 💠 GCP Login (Workload Identity)
+      id: gcloud_login
+      uses: AFP-DevOps/template-login-gcp@v1.1.0
+      with:
+        WI_PROJECT_NAME: ${{ vars.GCP_PROJECT || secrets.GCP_PROJECT }}
+        WI_IDENTITY_PROVIDER: ${{ vars.WI_IDENTITY_PROVIDER }}
+        WI_SERVICE_ACCOUNT: ${{ vars.WI_SERVICE_ACCOUNT_MAIN }}
+
+    - name: 💠 Initializing Terraform
+      id: init
+      run: |
+        tfswitch
+        terraform init -backend-config=backend.config
+
+    - name: 💠Unlocking Terraform
+      env:
+        UNLOCK_ID: ${{ inputs.UNLOCK_ID }}
+      run: |
+        terraform force-unlock -force $UNLOCK_ID
+
+  # ================================================================
+  tf-valid:
+    needs: [set-env]
+    name: "🔰 TF Valid"
+    runs-on: self-hosted
+    if: ${{ (inputs.UNLOCK_ID == '' || inputs.UNLOCK_ID == null) }}
+
+    container:
+      image: gcr.io/suracrossit-2/devops/gcloud:tfswitch
+      options: --user root
+      credentials:
+        username: "_json_key"
+        password: ${{ secrets.GCP_SERVICE_ACCOUNT_KEY }}
+
+    steps:
+    - name: 💠 Checking out code
+      uses: actions/checkout@v4
+      with:
+        submodules: recursive
+        token: ${{ secrets.DEVOPS_PAT }}
+
+    - name: 💠 Creating GH app token
+      uses: tibdex/github-app-token@v2
+      id: app-token
+      with:
+        app_id: ${{ vars.APP_ID || inputs.APP_ID }}
+        private_key: ${{ secrets.APP_PRIVATE_KEY }}
+        # skip-token-revoke: true
+
+    - name: 💠 Setting up GH credentials
+      id: set-credentials
+      run: |
+        if [ -n "${{ secrets.DEVOPS_PAT }}" ]; then
+          echo " -> Tomando el DEVOPS_PAT de secrets..."
+          echo "GIT_CREDENTIALS=https://user:${{ secrets.DEVOPS_PAT }}@github.com" >> $GITHUB_ENV
+
+        elif [ -n "${{ steps.app-token.outputs.token }}" ]; then
+          echo " -> Tomando el Github App Token..."
+          echo "GIT_CREDENTIALS=https://user:${{ steps.app-token.outputs.token }}@github.com" >> $GITHUB_ENV
+
+        else
+          echo "No valid GitHub credentials found."
+          exit 1
+
+        fi
+
+    - name: 💠 Extending Git credentials
+      uses: de-vri-es/setup-git-credentials@v2
+      with:
+        credentials: ${{ env.GIT_CREDENTIALS }}
+
+    - name: 💠 Initializing Terraform
+      run: |
+        tfswitch
+        terraform init -backend=false
+
+    - name: 💠 Validating TF instance
+      run: |
+        terraform validate
+
+  # ================================================================
+  tf-plan:
+    needs: [set-env, tf-valid]
+    name: "🔰 TF Plan"
+    runs-on: self-hosted
+    if: ${{ (inputs.UNLOCK_ID == '' || inputs.UNLOCK_ID == null) }}
+
+    outputs:
+      TF_PLAN: ${{ steps.plan.outputs.TF_PLAN }}
+
+    permissions:
+      contents: 'read'
+      id-token: 'write'
+      issues: write
+
+    container:
+      image: gcr.io/suracrossit-2/devops/gcloud:tfswitch
+      options: --user root
+      credentials:
+        username: "_json_key"
+        password: ${{ secrets.GCP_SERVICE_ACCOUNT_KEY }}
+
+    steps:
+    - name: 💠 Checking out code
+      uses: actions/checkout@v4
+      with:
+        submodules: recursive
+        token: ${{ secrets.DEVOPS_PAT }}
+
+    - name: 💠 Creating GH app token
+      uses: tibdex/github-app-token@v2
+      id: app-token
+      with:
+        app_id: ${{ vars.APP_ID || inputs.APP_ID }}
+        private_key: ${{ secrets.APP_PRIVATE_KEY }}
+        # skip-token-revoke: true
+
+    - name: 💠 Setting up GH credentials
+      id: set-credentials
+      run: |
+        if [ -n "${{ secrets.DEVOPS_PAT }}" ]; then
+          echo " -> Tomando el DEVOPS_PAT de secrets..."
+          echo "GIT_CREDENTIALS=https://user:${{ secrets.DEVOPS_PAT }}@github.com" >> $GITHUB_ENV
+
+        elif [ -n "${{ steps.app-token.outputs.token }}" ]; then
+          echo " -> Tomando el Github App Token..."
+          echo "GIT_CREDENTIALS=https://user:${{ steps.app-token.outputs.token }}@github.com" >> $GITHUB_ENV
+
+        else
+          echo "No valid GitHub credentials found."
+          exit 1
+
+        fi
+
+    - name: 💠 Extending Git credentials
+      uses: de-vri-es/setup-git-credentials@v2
+      with:
+        credentials: ${{ env.GIT_CREDENTIALS }}
+
+    - name: 💠 GCP Login (Workload Identity)
+      id: gcloud_login
+      uses: AFP-DevOps/template-login-gcp@v1.1.0
+      with:
+        WI_PROJECT_NAME: ${{ vars.GCP_PROJECT || secrets.GCP_PROJECT }}
+        WI_IDENTITY_PROVIDER: ${{ vars.WI_IDENTITY_PROVIDER }}
+        WI_SERVICE_ACCOUNT: ${{ vars.WI_SERVICE_ACCOUNT_MAIN }}
+
+    - name: 💠 Setting up TFVARS
+      shell: bash
+      env:
+        SECRETS: ${{ toJSON(secrets) }}
+      run: |
+
+        secrets=$(jq -r 'to_entries[] | select(.key | startswith("TF_VAR")) | .key' <<< "$SECRETS")
+        if [ -z "$secrets" ]; then
+          echo "No secrets found with prefix TF_VAR"
+
+        else
+          echo "Filtered secrets: $secrets"
+          for secret in $secrets; do
+            value="$(jq -r --arg key "$secret" '.[$key]' <<< "$SECRETS")"
+            # Check if the value contains newlines
+            if [[ "$value" == *$'\n'* ]]; then
+              echo "$secret<<EOF" >> $GITHUB_ENV
+              echo "$value" >> $GITHUB_ENV
+              echo "EOF" >> $GITHUB_ENV
+
+            else
+              echo "$secret=$value" >> $GITHUB_ENV
+
+            fi
+          done
+
+        fi
+
+    - name: 💠 Downloading backend config
+      if: ${{ (github.ref_name == 'main') }} # Only for DevOps Team
+      uses: actions/download-artifact@v4
+      with:
+        name: backend-config-main
+
+    - name: 💠 Initializing TF
+      id: init
+      run: |
+
+        set -x
+
+        ls
+        echo "TESTING BACKEND FILE"
+        cat backend.config
+        tfswitch
+        terraform init -backend-config=backend.config
+
+    - name: 💠 Executing TF Plan
+      id: plan
+      env:
+        TF_VAR_gh_token: ${{ secrets.DEVOPS_PAT }}
+      run: |
+
+        terraform plan -out=plan
+        terraform show plan -no-color > plan.txt
+
+        export TF_PLAN=$(cat plan.txt)
+
+        echo "TF_PLAN<<EOF" >> $GITHUB_OUTPUT
+        echo "$TF_PLAN" >> $GITHUB_OUTPUT
+        echo "EOF" >> $GITHUB_OUTPUT
+
+    - name: 💠 Uploading TF Plan
+      uses: actions/upload-artifact@v4
+      with:
+        name: tf-plan-main
+        path: |
+          plan
+          plan.txt
+          .terraform/
+          .terraform.lock.hcl
+        if-no-files-found: error
+        overwrite: true
+        include-hidden-files: true
+
+  # ================================================================
+  tf-aprove:
+    needs: [set-env, tf-plan]
+    name: "🔰 TF Approval"
+    runs-on: self-hosted
+    if: ${{ (inputs.UNLOCK_ID == '' || inputs.UNLOCK_ID == null) }}
+
+    permissions:
+      contents: 'read'
+      id-token: 'write'
+
+    container:
+      image: maniator/gh:latest
+
+    steps:
+    - name: 💠 Checking out code
+      uses: actions/checkout@v4
+      with:
+        submodules: recursive
+        token: ${{ secrets.DEVOPS_PAT }}
+
+    # Con Github App Token
+    - name: 💠 Creating GH app token
+      uses: tibdex/github-app-token@v2
+      id: app-token
+      with:
+        app_id: ${{ vars.APP_ID || inputs.APP_ID }}
+        private_key: ${{ secrets.APP_PRIVATE_KEY }}
+        # skip-token-revoke: true
+
+    - name: 💠 Downloading TF Plan
+      uses: actions/download-artifact@v4
+      with:
+        name: tf-plan-main
+
+    - name: 💠 Preparing TF Plan for approval
+      id: prepare-plan
+      run: |
+        set -x
+        # Define the maximum length for the issue body
+        MAX_LENGTH=50000  # 65500 is not enough for extense tfplan texts.
+
+        # Read the plan content
+        PLAN_CONTENT=$(cat plan.txt)
+
+        # Truncate the plan content to the maximum length
+        ISSUE_BODY="${PLAN_CONTENT:0:$MAX_LENGTH}"
+        echo "ISSUE_BODY<<EOF" >> $GITHUB_ENV
+        echo "$ISSUE_BODY" >> $GITHUB_ENV
+        echo "EOF" >> $GITHUB_ENV
+
+    - name: 💠 Triggering manual approval
+      uses: trstringer/manual-approval@v1
+      with:
+        secret: ${{ steps.app-token.outputs.token || secrets.DEVOPS_PAT }}
+        approvers: ${{ inputs.APROVERS_TEAM }}
+        minimum-approvals: 1
+        issue-title: "[PR] Terraform Plan ⚠️"
+        issue-body: |
+          # Verifica el Plan antes de aprobar 🚀
+          - *Es importante revisar el plan antes de aprobarlo. Por favor, verifica los cambios y aprueba si todo está correcto.*
+          - *No dudes en mencionar a alguien más si necesitas una segunda opinión.*
+          - *Aprueba con las palabra claves en la sección `Respond` de mas abajo para continuar con el despliegue del apply.*
+          - **El `Equipo DevOps` no se hace responsable de los cambios realizados en el plan ⚠️.**
+          - *Expande el Terrafom Plan para ver los cambios realizados. (Detalle del Terraform Plan)*
+          <details>
+            <summary>Detalle del Terraform Plan 🧭</summary>
+
+            ## **Terraform Plan** 📖
+            ```shell
+            ${{ env.ISSUE_BODY }}
+            ```
+          </details>
+          Leer las instrucciones `detalladamente`
+          Pushed by: @${{ github.actor }}, Action: `${{ github.event_name }}`
+        exclude-workflow-initiator-as-approver: false
+        additional-approved-words: 'si,ok,okay'
+        additional-denied-words: 'not-okay,nop,nope'
+      timeout-minutes: 60
+
+  # ================================================================
+  tf-apply:
+    needs: [set-env, tf-plan, tf-aprove]
+    name: "🔰 TF Apply"
+    runs-on: self-hosted
+    if: ${{ (inputs.UNLOCK_ID == '' || inputs.UNLOCK_ID == null) }}
+
+    permissions:
+      contents: 'read'
+      id-token: 'write'
+
+    container:
+      image: gcr.io/suracrossit-2/devops/gcloud:tfswitch
+      options: --user root
+      credentials:
+        username: "_json_key"
+        password: ${{ secrets.GCP_SERVICE_ACCOUNT_KEY }}
+
+    steps:
+    - name: 💠 Checking out code
+      uses: actions/checkout@v4
+      with:
+        submodules: recursive
+        token: ${{ secrets.DEVOPS_PAT }}
+
+    - name: 💠 Create GH app token
+      uses: tibdex/github-app-token@v2
+      id: app-token
+      with:
+        app_id: ${{ vars.APP_ID || inputs.APP_ID }}
+        private_key: ${{ secrets.APP_PRIVATE_KEY }}
+        # skip-token-revoke: true
+
+    - name: 💠 Setting up GH credentials
+      id: set-credentials
+      run: |
+        if [ -n "${{ secrets.DEVOPS_PAT }}" ]; then
+          echo " -> Tomando el DEVOPS_PAT de secrets..."
+          echo "GIT_CREDENTIALS=https://user:${{ secrets.DEVOPS_PAT }}@github.com" >> $GITHUB_ENV
+
+        elif [ -n "${{ steps.app-token.outputs.token }}" ]; then
+          echo " -> Tomando el Github App Token..."
+          echo "GIT_CREDENTIALS=https://user:${{ steps.app-token.outputs.token }}@github.com" >> $GITHUB_ENV
+
+        else
+          echo "No valid GitHub credentials found."
+          exit 1
+
+        fi
+
+    - name: 💠 Extending Git credentials
+      uses: de-vri-es/setup-git-credentials@v2
+      with:
+        credentials: ${{ env.GIT_CREDENTIALS }}
+
+    - name: 💠 GCP Login (Workload Identity)
+      id: gcloud_login
+      uses: AFP-DevOps/template-login-gcp@v1.1.0
+      with:
+        WI_PROJECT_NAME: ${{ vars.GCP_PROJECT || secrets.GCP_PROJECT }}
+        WI_IDENTITY_PROVIDER: ${{ vars.WI_IDENTITY_PROVIDER }}
+        WI_SERVICE_ACCOUNT: ${{ vars.WI_SERVICE_ACCOUNT_MAIN }}
+
+    - name: 💠 Downloading TF Plan
+      uses: actions/download-artifact@v4
+      with:
+        name: tf-plan-main
+
+    - name: 💠 Adding permissions to Providers files
+      run: |
+        chmod -R +x .terraform/providers/registry.terraform.io/
+
+    - name: 💠 Executing TF Apply
+      env:
+        TF_VAR_gh_token: ${{ secrets.DEVOPS_PAT }}
+      run: |
+        # terraform show plan
+        tfswitch
+        terraform apply -auto-approve plan

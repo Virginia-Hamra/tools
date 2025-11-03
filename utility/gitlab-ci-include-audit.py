@@ -1,3 +1,6 @@
+# This script connects to GitLab's API, collects all repositories in a group (including subgroups), reads each repository's .gitlab-ci.yml file, counts how many times one CI file includes another (include directive), and finally saves everything in an Excel file.
+
+
 import requests
 import yaml
 import os
