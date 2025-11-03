@@ -35,6 +35,12 @@ or
 From inside your project directory:
 
 ```bash
+git init
+git add .
+git commit "adding files"
+```
+
+```bash
 gh auth login
 ```
 ```bash
